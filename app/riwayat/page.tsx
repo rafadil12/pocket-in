@@ -5,9 +5,24 @@ import { useRouter } from "next/navigation"
 import { createClient } from "@/lib/supabase"
 import { SidebarProvider, SidebarTrigger } from "@/components/ui/sidebar"
 import { AppSidebar } from "@/components/app-sidebar"
-import { Calendar, ArrowUpRight, ArrowDownRight, Loader2, Filter } from "lucide-react"
+import { Calendar, ArrowUpRight, ArrowDownRight, Loader2, Filter, PieChart as PieIcon, BarChart3 } from "lucide-react"
 import { Input } from "@/components/ui/input"
 import { Button } from "@/components/ui/button"
+
+import { 
+  ResponsiveContainer, 
+  ComposedChart, 
+  Bar, 
+  Line, 
+  XAxis, 
+  YAxis, 
+  CartesianGrid, 
+  Tooltip as ChartTooltip, 
+  Legend,
+  PieChart,
+  Pie,
+  Cell
+} from "recharts"
 
 interface Transaksi {
   id: string
@@ -20,28 +35,33 @@ interface Transaksi {
 
 type FilterType = "harian" | "mingguan" | "bulanan" | "custom"
 
+const WARNA_KATEGORI = ["#f59e0b", "#a855f7", "#3b82f6", "#10b981", "#ef4444", "#64748b"]
+
+const formatRupiah = (angka: number) => {
+  return new Intl.NumberFormat("id-ID", {
+    style: "currency",
+    currency: "IDR",
+    minimumFractionDigits: 0
+  }).format(angka)
+}
+
 export default function RiwayatPage() {
   const router = useRouter()
   const supabase = createClient()
 
   const [loading, setLoading] = useState(true)
   const [semuaTransaksi, setSemuaTransaksi] = useState<Transaksi[]>([])
-  const [filteredTransaksi, setFilteredTransaksi] = useState<Transaksi[]>([])
-  const [filter, setFilter] = useState<FilterType>("harian") // Default ke harian
-  const [stats, setStats] = useState({ pemasukan: 0, pengeluaran: 0 })
+  const [filter, setFilter] = useState<FilterType>("bulanan")
 
-  // State Kontrol Dropdown Tanggal Custom
   const [isFilterOpen, setIsFilterOpen] = useState(false)
   const hariIni = new Date().toISOString().split("T")[0]
   
-  // State Temporary Input (Sebelum di-klik Terapkan)
   const [startDate, setStartDate] = useState(hariIni)
   const [endDate, setEndDate] = useState(hariIni)
-
-  // State Fix yang Digunakan untuk Filter Data (Setelah di-klik Terapkan)
   const [appliedStartDate, setAppliedStartDate] = useState(hariIni)
   const [appliedEndDate, setAppliedEndDate] = useState(hariIni)
 
+  // 1. SATU-SATUNYA EFFECT: Hanya untuk fetch data eksternal dari Supabase
   useEffect(() => {
     const fetchRiwayat = async () => {
       const { data: { user } } = await supabase.auth.getUser()
@@ -53,14 +73,12 @@ export default function RiwayatPage() {
       const { data, error } = await supabase
         .from("transaksi")
         .select("*")
-        .order("tanggal", { ascending: false })
-        .order("created_at", { ascending: false })
+        .order("tanggal", { ascending: true })
 
       if (error) {
         console.error(error.message)
       } else if (data) {
         setSemuaTransaksi(data as Transaksi[])
-        setFilteredTransaksi(data as Transaksi[])
       }
       setLoading(false)
     }
@@ -68,71 +86,88 @@ export default function RiwayatPage() {
     fetchRiwayat()
   }, [router, supabase])
 
-  // Efek Penyaringan Data
-  useEffect(() => {
-    const kini = new Date()
+  // ========================================================================
+  // LOGIKA KOMPUTASI INSTAN (Murni Perhitungan, Bebas Side-Effect & Bebas Error)
+  // ========================================================================
+  const kini = new Date()
+  
+  // Saring data berdasarkan filter aktif secara langsung saat render
+  const hasilFilter = semuaTransaksi.filter((item) => {
+    const tglTransaksi = new Date(item.tanggal)
     
-    const hasilFilter = semuaTransaksi.filter((item) => {
-      const tglTransaksi = new Date(item.tanggal)
-      
-      if (filter === "harian") {
-        return tglTransaksi.toDateString() === kini.toDateString()
-      }
-      
-      if (filter === "mingguan") {
-        const selisihWaktu = kini.getTime() - tglTransaksi.getTime()
-        const selisihHari = selisihWaktu / (1000 * 3600 * 24)
-        return selisihHari >= 0 && selisihHari <= 7
-      }
-      
-      if (filter === "bulanan") {
-        return (
-          tglTransaksi.getMonth() === kini.getMonth() &&
-          tglTransaksi.getFullYear() === kini.getFullYear()
-        )
-      }
+    if (filter === "harian") {
+      return tglTransaksi.toDateString() === kini.toDateString()
+    }
+    if (filter === "mingguan") {
+      const selisihWaktu = kini.getTime() - tglTransaksi.getTime()
+      const selisihHari = selisihWaktu / (1000 * 3600 * 24)
+      return selisihHari >= 0 && selisihHari <= 7
+    }
+    if (filter === "bulanan") {
+      return (
+        tglTransaksi.getMonth() === kini.getMonth() &&
+        tglTransaksi.getFullYear() === kini.getFullYear()
+      )
+    }
+    if (filter === "custom") {
+      return item.tanggal >= appliedStartDate && item.tanggal <= appliedEndDate
+    }
+    return true
+  })
 
-      if (filter === "custom") {
-        return item.tanggal >= appliedStartDate && item.tanggal <= appliedEndDate
-      }
-      
-      return true
-    })
+  // Sediakan data untuk tabel (terbaru di atas)
+  const filteredTransaksi = [...hasilFilter].sort((a, b) => new Date(b.tanggal).getTime() - new Date(a.tanggal).getTime())
 
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    setFilteredTransaksi(hasilFilter)
+  // Hitung akumulasi statistik finansial harian dan kategori secara paralel
+  let totalPemasukan = 0
+  let totalPengeluaran = 0
+  const petaKategori: { [key: string]: number } = {}
+  const petaTren: { [key: string]: { pem: number; peng: number } } = {}
 
-    let pem = 0
-    let peng = 0
-    hasilFilter.forEach((item) => {
-      if (item.tipe === "pemasukan") pem += item.nominal
-      else peng += item.nominal
-    })
-    setStats({ pemasukan: pem, pengeluaran: peng })
+  hasilFilter.forEach((item) => {
+    if (!petaTren[item.tanggal]) {
+      petaTren[item.tanggal] = { pem: 0, peng: 0 }
+    }
 
-  }, [filter, semuaTransaksi, appliedStartDate, appliedEndDate])
+    if (item.tipe === "pemasukan") {
+      totalPemasukan += item.nominal
+      petaTren[item.tanggal].pem += item.nominal
+    } else {
+      totalPengeluaran += item.nominal
+      petaTren[item.tanggal].peng += item.nominal
+      petaKategori[item.kategori] = (petaKategori[item.kategori] || 0) + item.nominal
+    }
+  })
 
-  // Fungsi Aksi Terapkan Filter Custom Tanggal
+  // Format ke Array untuk Donut Chart
+  const kategoriStats = Object.keys(petaKategori).map((namaKey) => {
+    const totalKategori = petaKategori[namaKey]
+    return {
+      name: namaKey,
+      value: totalKategori,
+      persentase: totalPengeluaran > 0 ? Math.round((totalKategori / totalPengeluaran) * 100) : 0
+    }
+  }).sort((a, b) => b.value - a.value)
+
+  // Format ke Array untuk Grafik Tren Aliran Kas
+  const trenStats = Object.keys(petaTren).map((tglKey) => ({
+    tanggalLabel: tglKey.split("-").slice(1).join("/"),
+    Pemasukan: petaTren[tglKey].pem,
+    Pengeluaran: petaTren[tglKey].peng
+  }))
+
   const handleApplyCustomFilter = () => {
     setAppliedStartDate(startDate)
     setAppliedEndDate(endDate)
     setFilter("custom")
-    setIsFilterOpen(false) // Tutup popover setelah diterapkan
-  }
-
-  const formatRupiah = (angka: number) => {
-    return new Intl.NumberFormat("id-ID", {
-      style: "currency",
-      currency: "IDR",
-      minimumFractionDigits: 0
-    }).format(angka)
+    setIsFilterOpen(false)
   }
 
   if (loading) {
     return (
       <div className="flex h-screen w-screen items-center justify-center bg-slate-50 font-mono">
         <Loader2 className="w-8 h-8 animate-spin text-slate-600" />
-        <span className="ml-2 text-slate-600">Memuat Riwayat...</span>
+        <span className="ml-2 text-slate-600">Sinkronisasi Struktur Grafik...</span>
       </div>
     )
   }
@@ -146,38 +181,22 @@ export default function RiwayatPage() {
           <h1 className="text-3xl font-bold tracking-tight">Review Catatan</h1>
         </div>
 
-        {/* Kontrol Bar atas: Kiri Tab Cepat, Kanan Filter Custom */}
+        {/* CONTROL BAR PANEL */}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-6 relative">
-          
-          {/* KIRI: Tab Seleksi Cepat */}
           <div className="flex gap-1 bg-slate-200 p-1 rounded-lg w-full sm:w-auto max-w-xs">
-            <button
-              onClick={() => setFilter("harian")}
-              className={`flex-1 px-4 py-1.5 text-xs font-bold rounded-md transition-all ${
-                filter === "harian" ? "bg-white text-slate-900 shadow-sm" : "text-slate-600 hover:text-slate-900"
-              }`}
-            >
-              Harian
-            </button>
-            <button
-              onClick={() => setFilter("mingguan")}
-              className={`flex-1 px-4 py-1.5 text-xs font-bold rounded-md transition-all ${
-                filter === "mingguan" ? "bg-white text-slate-900 shadow-sm" : "text-slate-600 hover:text-slate-900"
-              }`}
-            >
-              Mingguan
-            </button>
-            <button
-              onClick={() => setFilter("bulanan")}
-              className={`flex-1 px-4 py-1.5 text-xs font-bold rounded-md transition-all ${
-                filter === "bulanan" ? "bg-white text-slate-900 shadow-sm" : "text-slate-600 hover:text-slate-900"
-              }`}
-            >
-              Bulanan
-            </button>
+            {(["harian", "mingguan", "bulanan"] as const).map((tab) => (
+              <button
+                key={tab}
+                onClick={() => setFilter(tab)}
+                className={`flex-1 px-4 py-1.5 text-xs font-bold rounded-md capitalize transition-all ${
+                  filter === tab ? "bg-white text-slate-900 shadow-sm" : "text-slate-600 hover:text-slate-900"
+                }`}
+              >
+                {tab}
+              </button>
+            ))}
           </div>
 
-          {/* KANAN: Tombol Dropdown Filter Popover */}
           <div className="relative self-end sm:self-auto">
             <Button
               onClick={() => setIsFilterOpen(!isFilterOpen)}
@@ -187,47 +206,33 @@ export default function RiwayatPage() {
               }`}
             >
               <Filter className="w-3.5 h-3.5" />
-              {filter === "custom" ? "Range Aktif" : "Pilih Tanggal"}
+              {filter === "custom" ? "Range Aktif" : "Pilih Rentang"}
             </Button>
 
-            {/* Floating Card Seleksi Tanggal */}
             {isFilterOpen && (
               <div className="absolute right-0 top-11 z-50 p-4 bg-white rounded-xl border shadow-xl w-72 space-y-4 animate-in fade-in slide-in-from-top-2 duration-200">
                 <div className="space-y-1.5">
                   <label className="text-[10px] font-bold uppercase tracking-wider text-slate-500">Dari Tanggal</label>
-                  <Input
-                    type="date"
-                    value={startDate}
-                    onChange={(e) => setStartDate(e.target.value)}
-                    className="h-8 text-xs"
-                  />
+                  <Input type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} className="h-8 text-xs" />
                 </div>
                 <div className="space-y-1.5">
                   <label className="text-[10px] font-bold uppercase tracking-wider text-slate-500">Sampai Tanggal</label>
-                  <Input
-                    type="date"
-                    value={endDate}
-                    onChange={(e) => setEndDate(e.target.value)}
-                    className="h-8 text-xs"
-                  />
+                  <Input type="date" value={endDate} onChange={(e) => setEndDate(e.target.value)} className="h-8 text-xs" />
                 </div>
-                <Button 
-                  onClick={handleApplyCustomFilter} 
-                  className="w-full text-xs font-bold h-8 bg-slate-900 text-white hover:bg-slate-800"
-                >
-                  Submit
+                <Button onClick={handleApplyCustomFilter} className="w-full text-xs font-bold h-8 bg-slate-900 text-white hover:bg-slate-800">
+                  Terapkan Filter
                 </Button>
               </div>
             )}
           </div>
         </div>
 
-        {/* Info Box Ringkasan */}
-        <div className="grid gap-4 md:grid-cols-2 mb-8">
+        {/* BOX RINGKASAN KAS */}
+        <div className="grid gap-4 md:grid-cols-2 mb-6">
           <div className="p-4 bg-white rounded-xl border flex items-center justify-between shadow-sm">
             <div>
               <p className="text-xs text-muted-foreground uppercase font-semibold">Pemasukan Periode Ini</p>
-              <p className="text-xl font-bold text-green-600 mt-1">{formatRupiah(stats.pemasukan)}</p>
+              <p className="text-xl font-bold text-green-600 mt-1">{formatRupiah(totalPemasukan)}</p>
             </div>
             <ArrowUpRight className="w-5 h-5 text-green-500 bg-green-50 rounded" />
           </div>
@@ -235,13 +240,71 @@ export default function RiwayatPage() {
           <div className="p-4 bg-white rounded-xl border flex items-center justify-between shadow-sm">
             <div>
               <p className="text-xs text-muted-foreground uppercase font-semibold">Pengeluaran Periode Ini</p>
-              <p className="text-xl font-bold text-red-600 mt-1">{formatRupiah(stats.pengeluaran)}</p>
+              <p className="text-xl font-bold text-red-600 mt-1">{formatRupiah(totalPengeluaran)}</p>
             </div>
             <ArrowDownRight className="w-5 h-5 text-red-500 bg-red-50 rounded" />
           </div>
         </div>
 
-        {/* Tabel Data */}
+        {/* GRAFIK VISUAL PANEL */}
+        {filter !== "harian" && filteredTransaksi.length > 0 && (
+          <div className="grid gap-6 md:grid-cols-3 mb-6">
+            <div className="bg-white rounded-xl border shadow-sm p-5 md:col-span-2 flex flex-col h-80">
+              <div className="flex items-center gap-2 mb-4">
+                <BarChart3 className="w-4 h-4 text-slate-500" />
+                <h2 className="text-xs font-bold uppercase tracking-wider text-slate-700">Tren Aliran Kas</h2>
+              </div>
+              <div className="flex-1 w-full text-[10px]">
+                <ResponsiveContainer width="100%" height="100%">
+                  <ComposedChart data={trenStats}>
+                    <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f1f5f9" />
+                    <XAxis dataKey="tanggalLabel" tickLine={false} stroke="#64748b" />
+                    <YAxis tickLine={false} stroke="#64748b" tickFormatter={(v) => `Rp ${v/1000}k`} />
+                    <ChartTooltip formatter={(value) => formatRupiah(Number(value))} />
+                    <Legend iconSize={10} wrapperStyle={{ paddingTop: "10px" }} />
+                    <Bar dataKey="Pemasukan" fill="#10b981" radius={[4, 4, 0, 0]} maxBarSize={30} />
+                    <Line type="monotone" dataKey="Pengeluaran" stroke="#ef4444" strokeWidth={2.5} dot={{ r: 2 }} />
+                  </ComposedChart>
+                </ResponsiveContainer>
+              </div>
+            </div>
+
+            <div className="bg-white rounded-xl border shadow-sm p-5 flex flex-col h-80">
+              <div className="flex items-center gap-2 mb-2">
+                <PieIcon className="w-4 h-4 text-slate-500" />
+                <h2 className="text-xs font-bold uppercase tracking-wider text-slate-700">Proporsi Kategori</h2>
+              </div>
+              {kategoriStats.length === 0 ? (
+                <div className="flex-1 flex items-center justify-center text-xs text-muted-foreground">Tidak ada pengeluaran</div>
+              ) : (
+                <div className="flex-1 flex flex-col justify-center items-center relative text-[10px]">
+                  <div className="w-full h-40">
+                    <ResponsiveContainer width="100%" height="100%">
+                      <PieChart>
+                        <Pie data={kategoriStats} innerRadius={50} outerRadius={70} paddingAngle={3} dataKey="value">
+                          {kategoriStats.map((entry, index) => (
+                            <Cell key={`cell-${index}`} fill={WARNA_KATEGORI[index % WARNA_KATEGORI.length]} />
+                          ))}
+                        </Pie>
+                        <ChartTooltip formatter={(value) => formatRupiah(Number(value))} />
+                      </PieChart>
+                    </ResponsiveContainer>
+                  </div>
+                  <div className="grid grid-cols-2 gap-x-4 gap-y-1 w-full mt-2 border-t pt-2 overflow-y-auto max-h-20">
+                    {kategoriStats.map((entry, index) => (
+                      <div key={entry.name} className="flex items-center gap-1.5 truncate">
+                        <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: WARNA_KATEGORI[index % WARNA_KATEGORI.length] }} />
+                        <span className="text-slate-600 font-medium truncate">{entry.name} ({entry.persentase}%)</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* TABEL DATA UTAMA */}
         <div className="bg-white rounded-xl border shadow-sm p-6">
           <div className="flex items-center gap-2 mb-4">
             <Calendar className="w-5 h-5 text-slate-500" />
